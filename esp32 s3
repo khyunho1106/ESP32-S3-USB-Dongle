@@ -1,0 +1,223 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include "USB.h"
+#include "USBHIDKeyboard.h"
+
+// WiFi 설정
+const char* ssid = "USB DONGLE";
+const char* password = "12345678";
+
+// TCP 서버
+WiFiServer server(23);
+WiFiClient client;
+
+// USB HID Keyboard
+USBHIDKeyboard Keyboard;
+
+// 상태 변수
+bool apReady = false;
+bool lastCR = false;
+
+int lastStationCount = 0;
+
+// 특수키 입력
+void pressKey(uint8_t key) {
+
+    Keyboard.press(key);
+    delay(20);
+    Keyboard.release(key);
+}
+
+// WiFi AP 시작
+bool startAP() {
+
+    WiFi.mode(WIFI_AP);
+
+    IPAddress ip(192, 168, 4, 1);
+    IPAddress gateway(192, 168, 4, 1);
+    IPAddress subnet(255, 255, 255, 0);
+
+    WiFi.softAPConfig(ip, gateway, subnet);
+
+    bool result = WiFi.softAP(
+        ssid,
+        password,
+        6,      // WiFi 채널
+        0,      // SSID 표시
+        1       // 최대 접속 기기
+    );
+
+    if (!result) {
+        Serial.println("AP Start Failed");
+        return false;
+    }
+
+    // 송신 출력
+    WiFi.setTxPower(WIFI_POWER_5dBm);
+
+    // TCP 서버 시작
+    server.begin();
+    server.setNoDelay(true);
+
+    Serial.println("========================");
+    Serial.println("USB DONGLE Ready");
+    Serial.print("SSID: ");
+    Serial.println(ssid);
+    Serial.print("IP: ");
+    Serial.println(WiFi.softAPIP());
+    Serial.println("TCP Port: 23");
+    Serial.println("========================");
+
+    return true;
+}
+
+void setup() {
+
+    // USB 장치 이름 설정
+    USB.manufacturerName("USB DONGLE");
+    USB.productName("USB Wireless Keyboard");
+
+    // USB HID 초기화
+    Keyboard.begin();
+    USB.begin();
+
+    // USB 인식 대기
+    delay(2000);
+
+    Serial.begin(115200);
+
+    Serial.println("USB HID Started");
+
+    // WiFi AP 시작
+    apReady = startAP();
+}
+
+void loop() {
+
+    // AP 시작 실패 시 재시도
+    if (!apReady) {
+
+        delay(2000);
+        apReady = startAP();
+        return;
+    }
+
+    // 스마트폰 WiFi 연결 상태 확인
+    int stationCount = WiFi.softAPgetStationNum();
+
+    if (stationCount != lastStationCount) {
+
+        if (stationCount > 0) {
+
+            Serial.println("Phone WiFi Connected");
+
+        } else {
+
+            Serial.println("Phone WiFi Disconnected");
+
+            client.stop();
+            Keyboard.releaseAll();
+
+            lastCR = false;
+        }
+
+        lastStationCount = stationCount;
+    }
+
+    // TCP 연결 및 자동 재접속 대기
+    if (!client || !client.connected()) {
+
+        client.stop();
+
+        client = server.available();
+
+        if (client) {
+
+            client.setNoDelay(true);
+
+            lastCR = false;
+
+            Serial.println("App TCP Connected");
+
+            client.println("USB DONGLE Connected");
+        }
+    }
+
+    // 실시간 키보드 입력 처리
+    while (client && client.available()) {
+
+        int c = client.read();
+
+        if (c < 0) {
+            break;
+        }
+
+        Serial.printf("RX: 0x%02X\n", c);
+
+        // 한/영 전환
+        if (c == 0x01) {
+
+            pressKey(KEY_RIGHT_ALT);
+
+            Serial.println("KOR / ENG");
+
+            lastCR = false;
+        }
+
+        // Enter (CR)
+        else if (c == '\r') {
+
+            pressKey(KEY_RETURN);
+
+            lastCR = true;
+        }
+
+        // Enter (LF)
+        else if (c == '\n') {
+
+            if (!lastCR) {
+
+                pressKey(KEY_RETURN);
+            }
+
+            lastCR = false;
+        }
+
+        // Backspace
+        else if (c == 0x08 || c == 0x7F) {
+
+            pressKey(KEY_BACKSPACE);
+
+            lastCR = false;
+        }
+
+        // Tab
+        else if (c == 0x09) {
+
+            pressKey(KEY_TAB);
+
+            lastCR = false;
+        }
+
+        // ESC
+        else if (c == 0x1B) {
+
+            pressKey(KEY_ESC);
+
+            lastCR = false;
+        }
+
+        // 일반 ASCII 문자
+        else if (c >= 32 && c <= 126) {
+
+            Keyboard.write((uint8_t)c);
+
+            lastCR = false;
+        }
+
+        delay(5);
+    }
+
+    delay(1);
+}
