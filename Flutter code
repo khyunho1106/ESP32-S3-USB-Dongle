@@ -1,0 +1,594 @@
+import 'dart:io';
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+void main() {
+  runApp(const DongleApp());
+}
+
+class DongleApp extends StatelessWidget {
+  const DongleApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'USB DONGLE',
+      theme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.dark,
+        colorSchemeSeed: Colors.blue,
+      ),
+      home: const DongleHome(),
+    );
+  }
+}
+
+class DongleHome extends StatefulWidget {
+  const DongleHome({super.key});
+
+  @override
+  State<DongleHome> createState() => _DongleHomeState();
+}
+
+class _DongleHomeState extends State<DongleHome> {
+
+  static const String ip = '192.168.4.1';
+  static const int port = 23;
+
+  Socket? socket;
+  Timer? reconnectTimer;
+
+  bool connected = false;
+  bool connecting = false;
+  bool autoReconnect = true;
+
+  int connectionId = 0;
+
+  String status = 'Disconnected';
+  String previousText = '';
+
+  final controller = TextEditingController();
+  final focusNode = FocusNode();
+
+  // 앱 시작 시 자동 연결
+  @override
+  void initState() {
+    super.initState();
+
+    connect();
+
+    reconnectTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) {
+        if (autoReconnect &&
+            !connected &&
+            !connecting) {
+          connect();
+        }
+      },
+    );
+  }
+
+  // TCP 연결
+  Future<void> connect() async {
+
+    if (!mounted || connected || connecting) return;
+
+    final id = ++connectionId;
+
+    setState(() {
+      connecting = true;
+      status = 'Connecting...';
+    });
+
+    try {
+
+      final newSocket = await Socket.connect(
+        ip,
+        port,
+        timeout: const Duration(seconds: 3),
+      );
+
+      if (!mounted ||
+          id != connectionId ||
+          !autoReconnect) {
+
+        newSocket.destroy();
+        return;
+      }
+
+      socket = newSocket;
+
+      // TCP 전송 지연 최소화
+      newSocket.setOption(
+        SocketOption.tcpNoDelay,
+        true,
+      );
+
+      controller.clear();
+      previousText = '';
+
+      setState(() {
+        connected = true;
+        connecting = false;
+        status = 'Connected';
+      });
+
+      newSocket.listen(
+        (data) {
+          debugPrint(
+            String.fromCharCodes(data),
+          );
+        },
+
+        onDone: () {
+          if (socket == newSocket) {
+            connectionLost();
+          }
+        },
+
+        onError: (error) {
+          if (socket == newSocket) {
+            connectionLost();
+          }
+        },
+
+        cancelOnError: true,
+      );
+
+    } catch (e) {
+
+      if (!mounted || id != connectionId) return;
+
+      setState(() {
+        connected = false;
+        connecting = false;
+        status = 'Waiting for USB DONGLE';
+      });
+
+      debugPrint(e.toString());
+    }
+  }
+
+  // 연결 끊김 처리
+  void connectionLost() {
+
+    final oldSocket = socket;
+
+    socket = null;
+    oldSocket?.destroy();
+
+    if (!mounted) return;
+
+    setState(() {
+      connected = false;
+      connecting = false;
+      status = 'Connection Lost';
+    });
+  }
+
+  // 수동 연결 해제
+  void disconnect() {
+
+    connectionId++;
+
+    final oldSocket = socket;
+
+    socket = null;
+    oldSocket?.destroy();
+
+    focusNode.unfocus();
+
+    if (!mounted) return;
+
+    setState(() {
+      autoReconnect = false;
+      connected = false;
+      connecting = false;
+      status = 'Disconnected';
+    });
+  }
+
+  // 수동 연결
+  void manualConnect() {
+
+    setState(() {
+      autoReconnect = true;
+    });
+
+    connect();
+  }
+
+  // TCP 데이터 전송
+  void sendBytes(List<int> data) {
+
+    if (!connected || socket == null) return;
+
+    try {
+
+      socket!.add(data);
+
+    } catch (e) {
+
+      connectionLost();
+    }
+  }
+
+  // 실시간 키보드 입력
+  void onTextChanged(String newText) {
+
+    if (!connected) return;
+
+    int common = 0;
+
+    while (
+        common < previousText.length &&
+        common < newText.length &&
+        previousText.codeUnitAt(common) ==
+            newText.codeUnitAt(common)) {
+
+      common++;
+    }
+
+    // 삭제된 문자 처리
+    final removed = previousText.length - common;
+
+    if (removed > 0) {
+
+      sendBytes(
+        List.filled(removed, 0x08),
+      );
+    }
+
+    // 새로 입력된 문자 처리
+    final added = newText.substring(common);
+
+    final bytes = added.codeUnits
+        .where((c) => c >= 32 && c <= 126)
+        .toList();
+
+    if (bytes.isNotEmpty) {
+
+      sendBytes(bytes);
+    }
+
+    previousText = newText;
+
+    // 커서를 항상 입력창 마지막에 유지
+    controller.selection =
+        TextSelection.collapsed(
+      offset: newText.length,
+    );
+  }
+
+  // 입력창 갱신
+  void updateInput(String text) {
+
+    previousText = text;
+
+    controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(
+        offset: text.length,
+      ),
+    );
+  }
+
+  // 한/영 전환
+  void sendLanguage() {
+
+    sendBytes([0x01]);
+
+    focusNode.requestFocus();
+  }
+
+  // Enter
+  void sendEnter() {
+
+    sendBytes([0x0D]);
+
+    updateInput('');
+
+    focusNode.requestFocus();
+  }
+
+  // Backspace
+  void sendBackspace() {
+
+    sendBytes([0x08]);
+
+    if (controller.text.isNotEmpty) {
+
+      updateInput(
+        controller.text.substring(
+          0,
+          controller.text.length - 1,
+        ),
+      );
+    }
+
+    focusNode.requestFocus();
+  }
+
+  // Space
+  void sendSpace() {
+
+    sendBytes([0x20]);
+
+    updateInput('${controller.text} ');
+
+    focusNode.requestFocus();
+  }
+
+  // Tab
+  void sendTab() {
+
+    sendBytes([0x09]);
+
+    updateInput('');
+
+    focusNode.requestFocus();
+  }
+
+  // ESC
+  void sendEsc() {
+
+    sendBytes([0x1B]);
+
+    updateInput('');
+
+    focusNode.requestFocus();
+  }
+
+  // 특수키 버튼
+  Widget keyButton(
+    String label,
+    VoidCallback action,
+  ) {
+
+    return OutlinedButton(
+      onPressed: connected ? action : null,
+
+      style: OutlinedButton.styleFrom(
+        padding: const EdgeInsets.symmetric(
+          vertical: 16,
+        ),
+      ),
+
+      child: Text(
+        label,
+        style: const TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+
+  // 앱 종료
+  @override
+  void dispose() {
+
+    connectionId++;
+
+    reconnectTimer?.cancel();
+
+    final oldSocket = socket;
+    socket = null;
+    oldSocket?.destroy();
+
+    controller.dispose();
+    focusNode.dispose();
+
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+
+    return Scaffold(
+
+      appBar: AppBar(
+        title: const Text('USB DONGLE'),
+        centerTitle: true,
+
+        actions: const [
+          Padding(
+            padding: EdgeInsets.all(16),
+            child: Icon(Icons.usb),
+          ),
+        ],
+      ),
+
+      body: SafeArea(
+
+        child: SingleChildScrollView(
+
+          padding: const EdgeInsets.all(20),
+
+          child: Column(
+
+            crossAxisAlignment:
+                CrossAxisAlignment.stretch,
+
+            children: [
+
+              // 연결 상태
+              Card(
+
+                child: ListTile(
+
+                  leading: Icon(
+                    Icons.wifi,
+                    size: 36,
+                    color: connected
+                        ? Colors.green
+                        : Colors.grey,
+                  ),
+
+                  title: Text(status),
+
+                  subtitle: const Text(
+                    '$ip : $port',
+                  ),
+
+                  trailing: connecting
+                      ? const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child:
+                              CircularProgressIndicator(
+                            strokeWidth: 2,
+                          ),
+                        )
+                      : Icon(
+                          connected
+                              ? Icons.check_circle
+                              : Icons.error_outline,
+
+                          color: connected
+                              ? Colors.green
+                              : Colors.grey,
+                        ),
+                ),
+              ),
+
+              const SizedBox(height: 12),
+
+              // 자동 재접속 상태
+              Row(
+                children: [
+
+                  Icon(
+                    Icons.refresh,
+                    size: 18,
+                    color: autoReconnect
+                        ? Colors.green
+                        : Colors.grey,
+                  ),
+
+                  const SizedBox(width: 8),
+
+                  Text(
+                    autoReconnect
+                        ? 'Auto reconnect enabled'
+                        : 'Auto reconnect disabled',
+                  ),
+                ],
+              ),
+
+              const SizedBox(height: 24),
+
+              // 실시간 키보드 입력창
+              TextField(
+
+                controller: controller,
+                focusNode: focusNode,
+
+                enabled: connected,
+
+                autocorrect: false,
+                enableSuggestions: false,
+                enableInteractiveSelection: false,
+
+                keyboardType: TextInputType.text,
+                textInputAction: TextInputAction.done,
+
+                inputFormatters: [
+
+                  FilteringTextInputFormatter.allow(
+                    RegExp(r'[\x20-\x7E]'),
+                  ),
+                ],
+
+                decoration: const InputDecoration(
+
+                  labelText: 'Real-time Keyboard',
+                  hintText: 'Type here...',
+
+                  prefixIcon: Icon(Icons.keyboard),
+
+                  border: OutlineInputBorder(),
+                ),
+
+                onChanged: onTextChanged,
+
+                onSubmitted: (_) => sendEnter(),
+              ),
+
+              const SizedBox(height: 8),
+
+              Text(
+                connected
+                    ? 'Live input enabled'
+                    : 'Connect to USB DONGLE Wi-Fi',
+
+                style: TextStyle(
+                  color: connected
+                      ? Colors.green
+                      : Colors.grey,
+                ),
+              ),
+
+              const SizedBox(height: 20),
+
+              // 특수키
+              GridView.count(
+
+                crossAxisCount: 3,
+
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+
+                childAspectRatio: 1.8,
+
+                shrinkWrap: true,
+
+                physics:
+                    const NeverScrollableScrollPhysics(),
+
+                children: [
+
+                  keyButton('한/영', sendLanguage),
+
+                  keyButton('Tab', sendTab),
+
+                  keyButton('Esc', sendEsc),
+
+                  keyButton('⌫', sendBackspace),
+
+                  keyButton('Space', sendSpace),
+
+                  keyButton('Enter', sendEnter),
+                ],
+              ),
+
+              const SizedBox(height: 20),
+
+              // 연결 / 연결 해제
+              FilledButton(
+
+                onPressed: connected ||
+                        connecting ||
+                        autoReconnect
+                    ? disconnect
+                    : manualConnect,
+
+                child: Text(
+                  connected ||
+                          connecting ||
+                          autoReconnect
+                      ? 'Disconnect'
+                      : 'Connect',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
