@@ -1,0 +1,2 @@
+# ESP32-S3-USB-Dongle
+ESP32-S3 Wi-Fi USB HID/CDC Dongle
